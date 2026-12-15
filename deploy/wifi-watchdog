@@ -27,31 +27,73 @@ IFACE=${IFACE:-wlan0}
 THRESHOLD=${THRESHOLD:-3}
 PING_WAIT=${PING_WAIT:-5}
 STATE=${STATE:-/run/wifi-watchdog.$IFACE}
+# Reboot backoff: the first reboot needs REBOOT_MIN_UPTIME seconds of uptime,
+# each one after it twice the last, up to REBOOT_MAX_UPTIME. The count lives on
+# disk (it must survive the reboot it counts) and resets once the gateway
+# answers.
+REBOOT_MIN_UPTIME=${REBOOT_MIN_UPTIME:-600}
+REBOOT_MAX_UPTIME=${REBOOT_MAX_UPTIME:-21600}
+REBOOT_STATE=${REBOOT_STATE:-/var/lib/wifi-watchdog/reboots.$IFACE}
+REBOOT_CMD=${REBOOT_CMD:-systemctl reboot}
+NETDIR=${NETDIR:-/sys/class/net}
 
 # The gateway is whatever the routing table says right now, not a baked-in
 # address: a watchdog pinging a hardcoded IP starts lying the day the subnet
 # changes, and lies in the direction of "everything is fine".
 gw=$(ip route show default dev "$IFACE" 2>/dev/null | awk '{print $3; exit}')
 
-read_fails() {
+read_num() {
     local n
-    n=$(cat "$STATE" 2>/dev/null || echo 0)
+    n=$(cat "$1" 2>/dev/null || echo 0)
     case "$n" in ''|*[!0-9]*) n=0 ;; esac
     echo "$n"
 }
 
 if [ -n "$gw" ] && ping -c1 -W "$PING_WAIT" -I "$IFACE" "$gw" >/dev/null 2>&1; then
-    prev=$(read_fails)
+    prev=$(read_num "$STATE")
     [ "$prev" -gt 0 ] && echo "gateway $gw answering again after $prev failure(s)"
     echo 0 > "$STATE"
+    if [ "$(read_num "$REBOOT_STATE")" -gt 0 ]; then
+        echo "link recovered after $(read_num "$REBOOT_STATE") watchdog reboot(s)"
+        echo 0 > "$REBOOT_STATE"
+    fi
     exit 0
 fi
 
-fails=$(( $(read_fails) + 1 ))
+fails=$(( $(read_num "$STATE") + 1 ))
 echo "$fails" > "$STATE"
 echo "gateway ${gw:-<no default route>} unreachable via $IFACE ($fails/$THRESHOLD)"
 
 [ "$fails" -lt "$THRESHOLD" ] && exit 0
+
+# The interface itself is gone. On pixelpup (2026-12-12 and 12-14) the
+# brcmfmac firmware crashed, the SDIO card fell off the bus ("mmc1: card 0001
+# removed"), re-init failed, and wlan0 ceased to exist. nmcli cannot connect
+# a device that is not there: the bounce below failed 651 times in 34 hours,
+# then 315 times in 17, logging each failure honestly and fixing nothing.
+# Only a reboot brings the card back.
+#
+# Gated on the device being missing, not on bounces failing: a router outage
+# also fails every bounce, and rebooting jungler for that would cut the audio
+# and fix nothing. Backoff stops a chip that never comes back from
+# reboot-looping the box.
+if [ ! -e "$NETDIR/$IFACE" ]; then
+    reboots=$(read_num "$REBOOT_STATE")
+    need=$REBOOT_MIN_UPTIME
+    for ((i = 0; i < reboots && need < REBOOT_MAX_UPTIME; i++)); do need=$((need * 2)); done
+    [ "$need" -gt "$REBOOT_MAX_UPTIME" ] && need=$REBOOT_MAX_UPTIME
+    up=$(cut -d. -f1 /proc/uptime)
+    if [ "$up" -lt "$need" ]; then
+        echo "$IFACE does not exist; reboot $((reboots + 1)) waits for ${need}s uptime (now ${up}s)"
+        exit 0
+    fi
+    mkdir -p "$(dirname "$REBOOT_STATE")"
+    echo $((reboots + 1)) > "$REBOOT_STATE"
+    sync
+    echo "REBOOTING: $IFACE does not exist (wifi chip gone); watchdog reboot $((reboots + 1))"
+    $REBOOT_CMD
+    exit 0
+fi
 
 # A bounce reconnects an existing profile. It cannot conjure one, and losing
 # the profile outright is exactly what the power cut did to jungler. Without

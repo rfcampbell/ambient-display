@@ -533,8 +533,12 @@ The failure that cost the card was a power cut, so this was looked at
 deliberately rather than assumed. What is actually true today:
 
 - **Wifi reassociates on its own.** NetworkManager owns `wlan0` via a
-  netplan-generated connection with `autoconnect=yes` and powersave at the
-  default `0`. Nothing needs adding.
+  netplan-generated connection with `autoconnect=yes`. Its powersave is `0`,
+  which means "use the global default", and the global default is **on**
+  (`iwconfig wlan0` on jungler, which still has it: `Power Management:on`).
+  This was once written here as "nothing needs adding". After two firmware
+  crashes it is now forced off on pixelpup; see
+  [When the wifi chip itself dies](#when-the-wifi-chip-itself-dies).
 - **The client tolerates starting before the network is up**, which matters
   because it will. `feed.py` uses `connect_async` + `loop_start` with
   `reconnect_delay_set(1, 60)`, so a broker that is not there yet is a retry
@@ -549,8 +553,11 @@ deliberately rather than assumed. What is actually true today:
   content immediately instead of waiting for the mixer's next publish.
 - **`Restart=always` with `RestartSec=5`** covers the remaining cases.
 
-No watchdog is configured, and none was added. `/dev/watchdog` exists and
-`systemd`'s `RuntimeWatchdogSec` is off. A watchdog reboots a *hung* board,
+No *hardware* watchdog is configured, and none was added. (The wifi watchdog
+can reboot the Pi, but only when the wifi device has vanished. That is a
+separate mechanism, covered in
+[When the wifi chip itself dies](#when-the-wifi-chip-itself-dies).)
+`/dev/watchdog` exists and `systemd`'s `RuntimeWatchdogSec` is off. A watchdog reboots a *hung* board,
 which is not what happened here -- the card's filesystem was corrupted by
 losing power mid-write, and a watchdog neither prevents nor detects that. If
 this card dies the same way again, the things that would actually help are a
@@ -815,10 +822,65 @@ Run against a copy reverted to `reconnect`, it exits 1 with
 driven before trusting it -- a check nobody has watched fail is the thing this
 whole section is about.
 
-Where it stands as of 2026-09-03: **jungler** has the fixed script installed,
-enabled, fired, and both failure cases driven through it. **pixelpup** has not
-been done. Do not take that from this paragraph either -- run the three checks
-above on the host itself.
+Where it stands as of 2026-12-15: **both Pis** run the script with reboot
+escalation (md5 `ae1750695bde4221628521aec3ebc808`). On **pixelpup**, the
+missing-device reboot was driven against a real detached card. On
+**jungler**, it is installed and selftested but has not been driven, because
+the test reboots the box and would cut the room's audio. Don't take this
+paragraph's word for either -- run the three checks above on the host itself,
+and `md5sum /usr/local/sbin/wifi-watchdog`.
+
+#### When the wifi chip itself dies
+
+pixelpup was offline for 34 hours from 2026-12-12 20:11, then for 17 hours
+from 2026-12-14 12:56. Both outages had the same kernel signature:
+
+```
+brcmf_fw_crashed: Firmware has halted or crashed
+mmc1: card 0001 removed
+mmc1: error -22 whilst initialising SDIO card
+```
+
+The wifi firmware crashed, the SDIO card dropped off the bus, re-init failed,
+and `wlan0` stopped existing. The watchdog did exactly what it was written to
+do: it bounced 651 times and then 315 times, and logged
+`nmcli device connect wlan0: failed` every time. Every one of those lines was
+true. But a bounce reconnects a device, and there was no device to reconnect.
+Only a reboot brings the card back, and nothing was able to reboot.
+
+So when the gateway has failed `THRESHOLD` times **and `/sys/class/net/wlan0`
+does not exist**, the watchdog now reboots. It deliberately does not reboot
+because bounces keep failing: a router outage fails every bounce too, and
+rebooting jungler for that would cut the audio and fix nothing. Reboots back
+off. The first needs 10 minutes of uptime, each later one twice the last, up
+to 6 hours (`REBOOT_MIN_UPTIME`, `REBOOT_MAX_UPTIME`). The backoff is measured
+in uptime because pixelpup has no RTC. The count is kept in
+`/var/lib/wifi-watchdog/reboots.wlan0`, so it survives the reboot it counts,
+and it resets once the gateway answers.
+
+This was driven on pixelpup on 2026-12-15 by detaching the card the way the
+crash does (`echo -n mmc1:0001:1 > /sys/bus/sdio/drivers/brcmfmac/unbind`).
+An independent `systemd-run` reboot was armed at +15 min, so a watchdog that
+did nothing could not pass as one that worked:
+
+```
+15:52:03 wd-test: unbinding wifi card mmc1:0001:1
+15:53:03 gateway <no default route> unreachable via wlan0 (1/3)
+15:54:06 ... (2/3)
+15:55:16 ... (3/3)
+15:55:16 REBOOTING: wlan0 does not exist (wifi chip gone); watchdog reboot 1
+15:55:16 Stopped wd-test-fallback.timer      <- the fallback never fired
+15:56:22 back on the network, wlan0 connected
+15:58:30 link recovered after 1 watchdog reboot(s)   <- backoff count reset
+```
+
+The cause of the crash is a separate fix. Power and signal were clean
+(`get_throttled=0x0`, no undervoltage in either boot, -54 dBm), and power
+save was on. Power save is the usual trigger for this crash on the
+Zero 2 W's chip, so `deploy/wifi-powersave-off.conf` turns it off. After the
+reboot above, `iwconfig wlan0` reads `Power Management:off`. Whether that
+actually stops the crashes is something only time will show. The reboot is
+what makes a crash cost minutes instead of a day either way.
 
 The install, which has to be run on each Pi:
 
@@ -828,6 +890,8 @@ sudo install -Dm644 deploy/wifi-watchdog.service /etc/systemd/system/wifi-watchd
 sudo install -Dm644 deploy/wifi-watchdog.timer   /etc/systemd/system/wifi-watchdog.timer
 sudo install -Dm644 deploy/wifi-watchdog.default /etc/default/wifi-watchdog
 sudo install -Dm755 deploy/wifi-watchdog-selftest /usr/local/sbin/wifi-watchdog-selftest
+# pixelpup only (Zero 2 W); takes effect at the next connection/reboot:
+sudo install -Dm644 deploy/wifi-powersave-off.conf /etc/NetworkManager/conf.d/wifi-powersave-off.conf
 
 # Fail here rather than at 3am: check the recovery path's nmcli calls exist.
 sudo wifi-watchdog-selftest || echo "do not enable the timer until this passes"
@@ -843,7 +907,8 @@ A system service, not a user one: `nmcli` needs root to reconnect a device,
 and this has to run with nobody logged in. It is a oneshot on a timer rather
 than a daemon so that a crash inside it cannot take the watchdog out
 permanently -- the next tick starts clean -- and the failure count lives in
-`/run`, so a reboot starts at zero.
+`/run`, so a reboot starts at zero. (The reboot-backoff count lives in
+`/var/lib` instead, so it survives the reboot it counts.)
 
 It pings whatever `ip route` currently calls the default gateway rather than
 a hardcoded address, because a watchdog aimed at a stale IP fails in the
@@ -880,6 +945,9 @@ deploy/
   display-stop-notify         the alarm that runs when the process could not
   ha-alerts-display.yaml      the automations, without which none of it pages
   journald-persistent.conf    so a failing run's logs outlive the reboot
+  wifi-watchdog               bounce the wifi; reboot if the chip is gone
+  wifi-watchdog-selftest      prove the recovery calls exist
+  wifi-powersave-off.conf     pixelpup: power save off (firmware crashes)
 ```
 
 `render.render_slide(slide, theme, size, offset, brightness)` is pure, which
